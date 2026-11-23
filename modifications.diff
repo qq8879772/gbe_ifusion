@@ -1,0 +1,332 @@
+diff --git a/premake5.lua b/premake5.lua
+--- a/premake5.lua
++++ b/premake5.lua
+@@ -321,6 +321,22 @@
+     "libs/detours/**",
+ }
+ 
++-- InputFusion（注入模式）源码已融合进 steamclient，不再是外部 InputFusion.dll
++local ifusion_files = {
++    "ifusion/**/*.cpp",
++    "ifusion/**/*.h",
++    "ifusion/**/*.hpp",
++}
++local ifusion_includedirs = {
++    "ifusion",
++    "ifusion/src",
++    -- SDL3 头文件用 gbe 自己的 deps（deps/sdl/installXX/include），不用额外路径
++}
++-- 融合后额外要链的系统库（SDL3-static 已经在 deps_link 里了，不重复加）
++local ifusion_link_win = {
++    "Setupapi", "Version", "Imm32", "Hid", "Shell32", "Advapi32",
++    "Ole32", "Oleaut32", "uuid", "D3d11", "dxguid", "Propsys", "Shlwapi", "Dinput8",
++}
+ 
+ -- libs to link
+ ---------
+@@ -453,6 +469,7 @@
+ 
+ local common_link_win = {
+     -- os specific
++    "User32"   .. static_postfix,
+     "Ws2_32"   .. static_postfix,
+     "Iphlpapi" .. static_postfix,
+     "Wldap32"  .. static_postfix,
+@@ -698,9 +715,6 @@
+ filter { "system:windows", }
+     defines {
+         "_CRT_SECURE_NO_WARNINGS",
+-        -- required for RegDeleteTreeW() & co when building with MinGW-w64
+-        "_WIN32_WINNT=0x0601",
+-        "WINVER=0x0601",
+     }
+ -- Linux defines
+ filter { "system:not windows" }
+@@ -714,11 +728,6 @@
+ -- common compiler/linker options: source: https://gcc.gnu.org/onlinedocs/gcc/Cygwin-and-MinGW-Options.html
+ ---------
+ filter { "system:windows", "action:gmake*", }
+-    -- extra system libs MinGW-w64 needs explicitly (MSVC links these implicitly)
+-    links {
+-        "ole32", "oleaut32", "uuid", "shell32", "advapi32", "user32",
+-        "uxtheme", "version", "ssp", "setupapi", "cfgmgr32", "winusb",
+-    }
+     -- MinGw on Windows common defines
+     -- MinGw on Windows doesn't have a definition for '_S_IFDIR' which is microsoft specific: https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/stat-functions
+     -- this is used in 'base.cpp' -> if ( buffer.st_mode & _S_IFDIR)
+@@ -952,6 +961,9 @@
+         "EMU_OVERLAY", "ImTextureID=ImU64",
+         "EMU_EXPERIMENTAL_BUILD",
+     }
++    -- experimental api also hosts the built-in InputFusion (experimental only, never regular)
++    filter { "system:windows", }
++        defines { "IFUSION_BUILTIN" }
+ 
+ 
+     -- include dir
+@@ -1071,6 +1083,12 @@
+             arm_deps_libdir,
+             arm_deps_overlay_libdir,
+         }
++
++    -- InputFusion: same content as steamclient_experimental, only for the experimental api
++    filter { "system:windows", }
++        files { ifusion_files }
++        includedirs { ifusion_includedirs }
++        links { ifusion_link_win }
+ -- End api_experimental
+ 
+ 
+@@ -1106,6 +1124,7 @@
+     defines { -- added to all filters, later defines will be appended
+         "STEAMCLIENT_DLL", "EMU_OVERLAY", "ImTextureID=ImU64",
+         "EMU_EXPERIMENTAL_BUILD",
++        "IFUSION_BUILTIN",
+     }
+ 
+ 
+@@ -1228,6 +1247,12 @@
+             arm_deps_libdir,
+             arm_deps_overlay_libdir,
+         }
++
++    -- InputFusion（融合进来的注入式输入层）
++    filter { "system:windows", }
++        files { ifusion_files }
++        includedirs { ifusion_includedirs }
++        links { ifusion_link_win }
+ -- End steamclient_experimental
+ 
+ 
+@@ -1800,6 +1825,7 @@
+         libdirs {
+             arm_deps_libdir,
+         }
++
+ -- End steamclient_regular
+ 
+ 
+diff --git a/dll/base.cpp b/dll/base.cpp
+--- a/dll/base.cpp
++++ b/dll/base.cpp
+@@ -17,6 +17,9 @@
+ 
+ #include "dll/base.h"
+ #include "dll/settings_parser.h"
++#ifdef IFUSION_BUILTIN
++#include "ifusion_boot.h"
++#endif
+ 
+ #ifndef EMU_RELEASE_BUILD
+ #include "dbg_log/dbg_log.hpp"
+@@ -340,6 +343,26 @@
+ #ifdef EMU_EXPERIMENTAL_BUILD
+ 
+ static std::vector<void*> loaded_libs{};
++
++
++#ifdef IFUSION_BUILTIN
++// 融合模式：InputFusion 的源码已经编进本 DLL，这里只负责启动它
++// （它自己的线程里做 SDL 初始化 + inline hook XInput/DInput8/DInput/WinMM/GameInput）
++// 想临时关掉设环境变量 INPUTFUSION=0。
++static void boot_ifusion_builtin(unsigned int delay_ms = 0)
++{
++#ifdef __WINDOWS__
++    wchar_t flag[8]{};
++    if (GetEnvironmentVariableW(L"INPUTFUSION", flag, 8) > 0 && flag[0] == L'0') {
++        PRINT_DEBUG("InputFusion disabled by env");
++        return;
++    }
++    PRINT_DEBUG("booting builtin InputFusion");
++    InputFusion_Boot(delay_ms);
++#endif
++}
++#endif // IFUSION_BUILTIN
++
+ 
+ static void load_dlls()
+ {
+@@ -691,6 +714,9 @@
+             }
+             load_crack_dll();
+             load_dlls();
++#ifdef IFUSION_BUILTIN
++            boot_ifusion_builtin();
++#endif
+         break;
+ 
+         case DLL_PROCESS_DETACH:
+@@ -727,6 +753,9 @@
+     {
+         PRINT_DEBUG_ENTRY();
+         load_dlls();
++#ifdef IFUSION_BUILTIN
++        boot_ifusion_builtin(150);
++#endif
+     }
+ 
+     ~CppRuntimeTrick()
+diff --git a/dll/steam_controller.cpp b/dll/steam_controller.cpp
+--- a/dll/steam_controller.cpp
++++ b/dll/steam_controller.cpp
+@@ -22,6 +22,117 @@
+ #define DEADZONE_BUTTON_STICK 0.3
+ 
+ 
++
++#include <chrono>
++#include <cstring>
++
++#if defined(__WINDOWS__)
++#include <windows.h>
++#endif
++
++// ============================================================
++// 自动探测已接手柄型号（只影响对外上报，不改变输入读取方式）
++// ============================================================
++static bool hid_hex4(const std::string &upper, const char *key, unsigned int *out)
++{
++    std::size_t pos = upper.find(key);
++    if (pos == std::string::npos) return false;
++    pos += std::strlen(key);
++
++    unsigned int value = 0;
++    std::size_t got = 0;
++    for (; pos < upper.size() && got < 4; ++pos, ++got) {
++        const char c = upper[pos];
++        if (c >= '0' && c <= '9') value = value * 16u + (unsigned int)(c - '0');
++        else if (c >= 'A' && c <= 'F') value = value * 16u + (unsigned int)(c - 'A' + 10);
++        else return false;
++    }
++    if (got != 4) return false;
++    *out = value;
++    return true;
++}
++
++static std::string controller_type_from_vid_pid(unsigned int vid, unsigned int pid)
++{
++    switch (vid) {
++        case 0x054C: // Sony
++            if (pid == 0x0CE6 || pid == 0x0DF2) return "PS5";   // DualSense / DualSense Edge
++            if (pid == 0x0268) return "PS3";                    // DualShock 3
++            return "PS4";                                       // DualShock 4 各版本
++        case 0x057E: // Nintendo
++            return "SWITCH";
++        case 0x045E: // Microsoft
++            if (pid == 0x028E || pid == 0x028F || pid == 0x02D1 || pid == 0x02DD || pid == 0x0719) return "XBOX360";
++            return "XBOXONE";
++        default:
++            return {};
++    }
++}
++
++static std::string detect_controller_type_raw()
++{
++#if defined(__WINDOWS__)
++    UINT count = 0;
++    if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) != 0 || count == 0) return {};
++
++    std::vector<RAWINPUTDEVICELIST> devices(count);
++    if (GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) return {};
++
++    for (UINT i = 0; i < count; ++i) {
++        if (devices[i].dwType != RIM_TYPEHID) continue;
++
++        RID_DEVICE_INFO info{};
++        info.cbSize = sizeof(info);
++        UINT info_size = (UINT)sizeof(info);
++        if (!GetRawInputDeviceInfoA(devices[i].hDevice, RIDI_DEVICEINFO, &info, &info_size)) continue;
++        if (info.hid.usUsagePage != 0x01) continue;                          // Generic Desktop
++        if (info.hid.usUsage != 0x04 && info.hid.usUsage != 0x05) continue;  // Joystick / Gamepad
++
++        char name_buf[512]{};
++        UINT name_size = (UINT)sizeof(name_buf);
++        if (GetRawInputDeviceInfoA(devices[i].hDevice, RIDI_DEVICENAME, name_buf, &name_size) == (UINT)-1) continue;
++
++        std::string upper(name_buf);
++        std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) { return (char)std::toupper(c); });
++
++        unsigned int vid = 0, pid = 0;
++        if (!hid_hex4(upper, "VID_", &vid) || !hid_hex4(upper, "PID_", &pid)) continue;
++
++        const std::string type = controller_type_from_vid_pid(vid, pid);
++        if (!type.empty()) return type;
++    }
++#endif
++    return {};
++}
++
++// 2 秒内复用上次结果，避免频繁枚举设备
++static std::string detect_controller_type()
++{
++    static std::string cached{};
++    static std::chrono::steady_clock::time_point last{};
++    static bool has_last = false;
++
++    const auto now = std::chrono::steady_clock::now();
++    if (has_last && now - last < std::chrono::seconds(2)) return cached;
++
++    cached = detect_controller_type_raw();
++    last = now;
++    has_last = true;
++    return cached;
++}
++
++static void apply_auto_controller_type(class Settings *settings)
++{
++    if (!settings) return;
++    auto &cs = settings->controller_settings;
++    if (!cs.auto_type || !cs.controller_type_override.empty()) return;
++
++    const std::string type = detect_controller_type();
++    if (!type.empty()) {
++        cs.controller_type_override = type;
++        PRINT_DEBUG("auto detected controller type: %s", type.c_str());
++    }
++}
+ 
+ #if !defined(CONTROLLER_SUPPORT)
+ 
+@@ -243,6 +354,8 @@
+     if (disabled || initialized) {
+         return true;
+     }
++
++    apply_auto_controller_type(settings);
+ 
+     GamepadInit();
+     GamepadUpdate();
+@@ -1085,6 +1198,7 @@
+ ESteamInputType Steam_Controller::GetInputTypeForHandle( ControllerHandle_t controllerHandle )
+ {
+     PRINT_DEBUG("%llu", controllerHandle);
++    apply_auto_controller_type(settings);
+     auto controller = controllers.find(controllerHandle);
+     if (controller == controllers.end()) return k_ESteamInputType_Unknown;
+     
+diff --git a/dll/dll/settings.h b/dll/dll/settings.h
+--- a/dll/dll/settings.h
++++ b/dll/dll/settings.h
+@@ -111,6 +111,8 @@
+     std::map<std::string, std::map<std::string, std::pair<std::set<std::string>, std::string>>> action_set_layers{};
+     std::string controller_type_override{};
+     bool enabled{};
++    // 没写 type= 时是否自动探测已接手柄的型号（默认开）
++    bool auto_type{true};
+ };
+ 
+ struct Group_Clans {
+diff --git a/dll/settings_parser.cpp b/dll/settings_parser.cpp
+--- a/dll/settings_parser.cpp
++++ b/dll/settings_parser.cpp
+@@ -648,6 +648,10 @@
+     settings_client->controller_settings.controller_type_override = type;
+     PRINT_DEBUG("Setting Controller type override to: '%s'", type.c_str());
+     
++    bool auto_type = ini.GetBoolValue("app::controller", "auto_type", true);
++    settings_client->controller_settings.auto_type = auto_type;
++    PRINT_DEBUG("Auto controller type detection: %s", auto_type ? "on" : "off");
++
+     bool enabled = ini.GetBoolValue("app::controller", "steam_input", false);
+     settings_client->controller_settings.enabled = enabled;
+     if (enabled) {
