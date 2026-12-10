@@ -1,0 +1,43 @@
+--- a/ifusion/src/dllmain.cpp
++++ b/ifusion/src/dllmain.cpp
+@@ -97,12 +97,23 @@
+            HIDAPI_PSx = auto (default) keeps the old behaviour when nothing
+            native is on, and yields to the native backend when something is. */
+         {
+-            /* Sony pads keep the same routing as before: WGI / GameInput count
+-               as native here even when this build suppresses one of them, so
+-               "auto" still yields and the pad lands on DirectInput - exactly
+-               what the working setup did. Only the Xbox side changed. */
+-            const bool native_pad_api = SDL_Hints.GAMEINPUT || SDL_Hints.WGI
+-                                     || (SDL_Hints.RAWINPUT && SDL_Hints.XINPUT);
++            /* A backend only counts as native when it survives the hints set
++               above.  Counting a configured-but-suppressed backend here left
++               the Sony pad with no owner at all: GameInput is disabled inside
++               SDL by our own detour, WGI is suppressed when the SDL XInput
++               backend is on, and SDL's DirectInput is killed by the dinput8 /
++               dinput detours.  The pad then yielded to nobody, SDL_Init never
++               finished and XInputGetState waited forever, which is the black
++               screen seen when no ini was present.  Only the Xbox side has
++               changed since 14.4.0. */
++            const bool gi_eff     = SDL_Hints.GAMEINPUT && !Flags().gameinput_detour;
++            const bool wgi_eff    = SDL_Hints.WGI && !SDL_Hints.XINPUT;
++            const bool raw_eff    = SDL_Hints.RAWINPUT && SDL_Hints.XINPUT;
++            const bool dinput_eff = !(Flags().dinput8_detour || Flags().dinput_detour);
++            const bool native_pad_api = gi_eff || wgi_eff || raw_eff;
++            /* Last resort: when nothing else can claim the pad, keeping HIDAPI
++               is always better than handing it to a backend that is not there. */
++            const bool any_owner = native_pad_api || dinput_eff;
+             /* A light bar mode or the gyro assist only exists on the HID path:
+                SDL's WGI backend returns SDL_Unsupported() from SetLED, and the
+                GameInput backend has no LED / sensor output at all. So when the
+@@ -118,6 +129,10 @@
+                             who, Flags().led_mode, (int) Flags().gyro_stick);
+                     return true;
+                 }
++                if (!any_owner) {
++                    SDL_Log("HIDAPI: %s kept on HIDAPI (no native backend would claim it)", who);
++                    return true;
++                }
+                 if (native_pad_api) {
+                     SDL_Log("HIDAPI: %s left to the native backend (GAMEINPUT=%d WGI=%d RAWINPUT=%d)",
+                             who, (int) SDL_Hints.GAMEINPUT, (int) SDL_Hints.WGI, (int) SDL_Hints.RAWINPUT);
